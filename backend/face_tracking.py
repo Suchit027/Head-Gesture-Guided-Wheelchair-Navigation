@@ -208,8 +208,8 @@ def classify(horizontal, vertical, current="none", release=RELEASE_FRACTION):
     Turn command strengths into a direction.
 
     Only one direction is ever returned, and the dominant axis wins, for the
-    same reason as in marker mode: speed is persistent, so one command at a time
-    is all the wheelchair model needs.
+    same reason as in marker mode: steering holds speed in the wheelchair model,
+    so one command at a time is all it needs.
 
     The direction already active only has to stay above `release`; a new one has
     to clear 1.0. That hysteresis is what stops a held gesture from flickering.

@@ -91,11 +91,11 @@ function clamp(value: number, min: number, max: number): number {
 /**
  * Advance the chair by one timestep.
  *
- * Speed is *persistent*: "up" and "down" change it, "left" and "right" steer
- * without altering it. That matters because the gesture backend emits one
- * direction at a time (its detector is an if/elif chain), so a model requiring
- * simultaneous throttle and steering would be undrivable. It also matches how
- * real head-gesture chairs behave.
+ * "up" and "down" change speed; "left" and "right" steer without altering it,
+ * and "none" coasts gently to a stop. Steering holding speed matters because
+ * the gesture backend emits one direction at a time (its detector is an if/elif
+ * chain), so a model requiring simultaneous throttle and steering would be
+ * undrivable.
  *
  * `delta` is real elapsed seconds, so behaviour does not vary with framerate.
  */

@@ -5,10 +5,9 @@ driving a head-gesture-controlled wheelchair before using a real one.
 
 A webcam watches your head, and the direction you move it drives a wheelchair
 through a 3D environment that you can shape to match the corridor or ward you
-actually use. There are two ways to track the head, chosen when you start the
-backend:
+actually use. There are two ways to track the head, chosen when you start it:
 
-| | **Face** (`--method face`) | **Marker** (default) |
+| | **Face** (default) | **Marker** (`--method marker`) |
 |---|---|---|
 | On your head | nothing | a small green ball on an elastic band |
 | Setup each session | none — no calibration | set a neutral position |
@@ -150,7 +149,7 @@ Move your **head**, not just your eyes.
 | Nod **up** (chin up) | Tilt so the ball goes **up** | Accelerate |
 | Nod **down** | Tilt so the ball goes **down** | Slow down, then reverse |
 | **Turn** or **tilt** (ear to shoulder) left / right | Tilt **left / right** | Steer, without changing speed |
-| Face the screen | Ball inside the yellow box | Keep going at the current speed |
+| Face the screen | Ball inside the yellow box | Coast gently to a stop |
 
 In face mode the camera view has a small joystick inset in the corner: the red
 dot is your head, and a command is issued when it leaves the yellow square. In
@@ -158,9 +157,14 @@ marker mode the ball has to leave the yellow box around your neutral position.
 
 Two behaviours that are deliberate and worth knowing:
 
-**Speed sticks.** Tilting left to steer does not slow you down. Only up and down
-change your speed. This is because the tracker reports one direction at a time,
-so needing to steer and accelerate simultaneously would make it undrivable.
+**Steering keeps your speed.** Turning left or right does not slow you down —
+only up and down change it. The tracker reports one direction at a time, so if
+steering cost speed you would have to keep alternating between "accelerate" and
+"turn".
+
+**Holding still coasts to a stop.** Back in the neutral position the chair
+slows gently (about 0.3 m/s every second) and stops; it does not keep going. To
+keep moving, keep the "up" gesture held — or keep steering, which holds speed.
 
 **Steering from a standstill creeps forward.** Holding left or right brings the
 chair up to a slow walk on its own, so getting round a corner does not mean
@@ -171,8 +175,8 @@ The **speed limit** control sets a ceiling for the whole session. Start low —
 0.5 m/s — and raise it as you get comfortable. The world is scaled to a real
 powered wheelchair: about 1.5 m/s top speed and paths 1.2–1.8 m wide.
 
-**Arrow keys work whenever head control is off**, which is useful for checking a
-route before a session.
+**Arrow keys work whenever head control is not driving**, which is useful for
+checking a route before a session.
 
 ---
 
@@ -200,9 +204,9 @@ be exported and imported as JSON files to move between machines.
 
 Commands are issued once your head is turned, tilted or nodded past a
 threshold, in degrees. Defaults are **18° turn**, **15° tilt** and **12° nod** —
-nodding is smallest because most people have less comfortable up/down movement. Lower them for someone with
-limited neck movement; raise them if ordinary glances at the screen steer the
-chair. Adjust live:
+nodding is smallest because most people have less comfortable up/down movement.
+Lower them for someone with limited neck movement; raise them if ordinary
+glances at the screen steer the chair. Adjust live, while the simulator runs:
 
 ```bash
 curl -X POST localhost:5001/settings -H 'Content-Type: application/json' \
@@ -281,7 +285,7 @@ mean the camera is on.
 | `Start` window says `Could not start: …` | The message says what is missing — usually Python or Node.js not installed, or no internet on the first start. Fix it and double-click `Start` again. |
 | `Cannot reach the tracking backend` | The `Start` window was closed, or it stopped after the browser tab had been closed for a while. Double-click `Start` again. |
 | `Backend running, but no camera` | Camera permission not granted (see [Platform notes](#platform-notes)), or another app — Teams, Zoom, a browser tab — is holding the camera. Close it, then close and restart `Start`. With a USB webcam, try `--camera 1`. |
-| `Face not visible` | Face the camera, and light your face from the front — a bright window behind you leaves the face in shadow. Very strong turns (beyond ~60°) lose the face; the chair keeps its last command for 0.3 s, then stops. |
+| `Face not visible` | Face the camera, and light your face from the front — a bright window behind you leaves the face in shadow. Very strong turns (beyond ~60°) lose the face; the chair keeps its last command for 0.3 s, then coasts to a stop. |
 | `Could not download the face model` | The first face-mode start needs internet once. Run the `curl` command it prints, or copy `backend/models/face_landmarker.task` from another machine. |
 | `Face mode needs MediaPipe` | On an Intel Mac, use `--method marker`. Otherwise delete the `.venv` folder and start again. |
 | Face mode steers on its own | The camera is off to one side — see [Camera off to one side?](#face-mode-how-far-to-turn-tilt-or-nod). Or a threshold is too low for your posture: read the `turn` / `tilt` angles while holding still and raise `yaw` or `roll`. |
@@ -306,10 +310,10 @@ The stack is cross-platform. Where the platforms genuinely differ:
 | Granting camera access | System Settings → Privacy & Security → Camera → enable your terminal | Settings → Privacy & security → Camera → allow desktop apps | add your user to the `video` group |
 | Port 5000 | taken by AirPlay Receiver — the backend uses 5001 | usually free | usually free |
 
-The backend picks the camera backend automatically and `GET /status` reports
-which one it used. On Windows it tries DirectShow before Media Foundation,
+The camera backend is picked automatically, and the `Start` window names the one
+it used (`Camera opened via …`). On Windows it tries DirectShow before Media Foundation,
 because MSMF is OpenCV's default there but often takes several seconds to open a
 built-in webcam, or fails on it entirely.
 
-> Windows support is implemented and reasoned about but **has not been tested on
-> a Windows machine**.
+> Windows support — including `Start.bat` — is implemented and reasoned about
+> but **has not been tested on a Windows machine**.

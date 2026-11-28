@@ -22,21 +22,21 @@ components/
   wheelchair-simulation.tsx   R3F canvas, chase camera, telemetry
   tracks/polygon-track.tsx    data-driven scenery for any polygon
   track-editor.tsx            top-down SVG route editor
-  head-movement-indicator.tsx gesture panel + backend polling
+  head-movement-indicator.tsx Head panel — presentational; state is in page.tsx
   video-feed.tsx              annotated MJPEG view
   ui/                         only the 6 shadcn components actually used
 lib/
   track.ts             track geometry — the centre of gravity of the project
   wheelchair-model.ts  motion model, deliberately headless
   track-storage.ts     localStorage persistence + JSON import/export
-  backend.ts           backend URLs, one place
+  backend.ts           backend URLs, one place (same-origin in production)
+  use-head-tracking.ts backend polling — at page level, see below
 backend/
   camera.py                    CameraTracker: camera ownership + capture loop
   marker_tracking.py           green-ball method, no Flask dependency
   face_tracking.py             markerless head-pose method, no Flask dependency
   models/                      MediaPipe model, downloaded on first run (gitignored)
   head_movement_detection.py   Flask server, --method selection, lifecycle
-lib/use-head-tracking.ts       backend polling — at page level, see below
 prototypes/          superseded experiments, nothing imports them
 start.py             one-command launcher: setup, build, run, open browser
 Start.command        double-click wrapper for start.py (macOS)
@@ -48,8 +48,8 @@ out/                 static build of the frontend, served by the backend (gitign
 
 Two halves. The **Next.js + React Three Fiber frontend** is the simulator and
 route editor; the **Python/Flask + OpenCV backend** watches the head — a green
-marker or the bare face, chosen at launch — and reports a direction over HTTP. The frontend is fully usable without the backend
-— arrow keys drive.
+marker or the bare face, chosen at launch — and reports a direction over HTTP.
+The frontend is fully usable without the backend — arrow keys drive.
 
 ### How it runs: one process in production, two in development
 
@@ -155,12 +155,14 @@ Neither tracker module has a **Flask dependency**, so detection is testable
 headlessly. **Keep it that way.**
 
 **Method selection.** `head_movement_detection.py --method marker|face`
-(or `GESTURE_METHOD`, flag wins; default `marker`) builds one tracker via
+(or `GESTURE_METHOD`, flag wins) builds one tracker via
 `create_tracker()`. Routes only touch the shared interface — `direction`,
 `detected`, `calibrated`, `camera_ok`, `method`, plus `calibrate()`,
 `status()` and `apply_settings()` — so each method owns its own settings
 schema. `/head_direction` reports `method`, and the frontend adapts its copy and
-hides "Set neutral position" in face mode.
+hides "Set neutral position" in face mode. Defaults differ on purpose: the
+backend script defaults to `marker`, so existing instructions and scripts keep
+working; `start.py`, which is what end users run, defaults to `face`.
 
 **`camera.py` — `CameraTracker`.** Everything in
 [Camera lifecycle](#camera-lifecycle) lives here: main-thread open, backend
@@ -228,9 +230,15 @@ laptop.
 
 ## Design decisions worth not undoing
 
-**Speed is persistent.** Up/down change it; left/right steer without altering it.
-The detector emits one direction at a time (its classifier is an if/elif chain),
-so a model needing simultaneous throttle and steering would be undrivable.
+**Steering holds speed.** Up/down change speed; left/right steer without
+altering it. The detector emits one direction at a time (its classifier is an
+if/elif chain), so a model needing simultaneous throttle and steering would be
+undrivable.
+
+**Neutral coasts to a stop** (`COAST 0.3 m/s²`). Earlier docs claimed speed was
+fully persistent — "hold still, keep going" — but the model has always coasted
+on `none`. The docs now match the code. Whether head control *should* latch
+speed instead is an open decision (see [Known loose ends](#known-loose-ends)).
 
 **Turn assist.** Holding left/right creeps up to 0.35 m/s, capped at half the
 session speed limit, and only when moving forwards — turning while reversing
@@ -245,9 +253,10 @@ and neutral head position varies per session.
 
 **Never fabricate gesture input.** The head-movement indicator used to fall back
 to random directions when the backend was unreachable, which would let a whole
-training session run on noise while looking exactly like a working one. It now
-stops the chair and reports the disconnected state, and distinguishes "holding
-still" from "marker not visible" — both produce no movement but mean opposite
+training session run on noise while looking exactly like a working one. Now
+`useHeadTracking` reports `none` whenever the backend is unreachable, times out
+or has no camera, and the panel shows which, distinguishing "holding still"
+from "marker/face not visible" — both produce no command but mean opposite
 things to a trainee. The mock `/api/head-movement` route that did the same thing
 has been deleted; do not reintroduce it.
 
@@ -307,7 +316,8 @@ single one is sufficient:
    disappears. POSIX only: Windows has no reparenting, but it terminates
    console-attached processes itself.
 3. **Idle timeout** (`IDLE_TIMEOUT`, default 120 s) — no client requests, no
-   camera.
+   camera. The open app's `/heartbeat` every 15 s counts as a request, so this
+   fires about two minutes after the browser tab is closed.
 
 **The idle timeout is the real safety net**, because 1 and 2 both key off *how
 the process was launched* and neither is airtight. A launcher that spawns the
@@ -337,8 +347,10 @@ Each of these cost real debugging time.
 
 1. **Port 5000 is taken by macOS AirPlay Receiver.** Every endpoint returned
    `403 Forbidden` with `Server: AirTunes/…`. The backend defaults to **5001**
-   (`PORT=` to override; the frontend uses `NEXT_PUBLIC_BACKEND_URL`, inlined at
-   build time, so a change needs a dev-server restart).
+   (`start.py --port` or `PORT=` to override). The served build uses its own
+   origin, so any port just works; under `npm run dev` the frontend targets 5001
+   unless `NEXT_PUBLIC_BACKEND_URL` says otherwise — inlined at build time, so a
+   change needs a dev-server restart.
 2. **OpenCV cannot request camera permission from a worker thread** on macOS
    ("can not spin main run loop from other thread"). `open_camera()` must be
    called on the **main** thread; only the read loop is threaded. Opening it in
@@ -352,7 +364,8 @@ Each of these cost real debugging time.
    opencv-contrib 4.14.0.94 / mediapipe 1.2.3 / numpy 2.5.5.
 5. **Windows is reasoned about, not tested** — no Windows machine available. The
    camera-backend order (DirectShow → MSMF → default) addresses the known MSMF
-   slowness but is unverified. `GET /status` names the backend actually used.
+   slowness but is unverified. The startup log (`Camera opened via …`) names the
+   backend actually used.
 
 ## Testing
 
@@ -360,14 +373,15 @@ There are two committed test suites:
 
 ```bash
 .venv/bin/python backend/test_marker_smoke.py    # 32 checks, no camera, no Flask
-.venv/bin/python backend/test_face_smoke.py      # 68 checks, no camera, no faces
+.venv/bin/python backend/test_face_smoke.py      # 70 checks, no camera, no faces
 ```
 
 `test_face_smoke.py` swaps MediaPipe for a stub that reports the transformation
 matrix for a **known** pose, so every check knows the true angle: matrix → angle
 conversion, classification and hysteresis, turn/tilt/nod gestures, lost-face
 grace, largest-face selection, re-centring, settings clamping, the model
-download's checksum and partial-file handling (offline, via `file://`), and
+download's checksum and partial-file handling (offline, via `file://`), the
+capture loop surviving a throwing frame (with the held command dropped), and
 `--method`/`GESTURE_METHOD` selection. It also loads the real model (downloading
 it on first run) to confirm it finds no face in blank or noisy frames.
 
@@ -376,8 +390,8 @@ output — the stub is built in the convention `pose_from_matrix()` assumes. Tha
 was checked on real photos (see the face method notes) and should be re-checked
 after any MediaPipe upgrade.
 
-`test_marker_smoke.py` drives `MarkerTracker.process()` with synthetic frames — calibration,
-all four gestures, the mirroring sense on both axes, dead-zone boundaries,
+`test_marker_smoke.py` drives `MarkerTracker.process()` with synthetic frames —
+calibration, all four gestures, the mirroring sense on both axes, dead-zone boundaries,
 hysteresis, blob rejection (red ball, speck, non-circular bar, smaller decoy),
 lost-marker grace, a retuned HSV window, and a noisy background. It derives its
 thresholds from the module constants, so retuning them moves the expectations
@@ -426,8 +440,16 @@ Standing verification:
 
 ```bash
 npx tsc --noEmit      # clean under strict
-npx next build        # clean
+npx next build        # clean; writes the static build to out/
 ```
+
+The launcher was verified by hand on macOS, with `--camera 99` so no real camera
+opens: a first run from nothing (creates `.venv`, `npm ci`, builds, serves), a
+second run (≈1 s, all steps skipped), a rebuild after a source edit, a second
+launch while running (just reopens the browser), Ctrl-C (both processes exit,
+port freed), and `kill -9` of the launcher (orphan watchdog releases the
+camera). Also checked: every route, a 404, and path-traversal attempts on the
+static route.
 
 ## Known loose ends
 
@@ -452,5 +474,11 @@ npx next build        # clean
   be installed. A packaged app (PyInstaller bundle of backend + `out/`) would
   remove that, at the cost of MediaPipe bundling work and code signing so
   macOS/Windows do not warn about an unsigned app.
-- **Dead zone has no UI** (nor do face-mode thresholds). Tuning is a `curl` to `POST /settings`. A slider in
-  the Head panel would be a natural addition.
+- **Open decision: should head control latch speed?** Today neutral coasts to a
+  stop, so a face-mode user must keep their chin raised to keep moving, which
+  takes their eyes off the screen. Latching speed on neutral would fix that,
+  but then stopping needs care — e.g. make "down" brake to exactly 0 and
+  require a fresh "down" to start reversing. Arrow keys should keep coasting
+  either way.
+- **Dead zone has no UI** (nor do face-mode thresholds). Tuning is a `curl` to
+  `POST /settings`. A slider in the Head panel would be a natural addition.

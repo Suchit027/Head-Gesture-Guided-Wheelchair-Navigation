@@ -119,10 +119,10 @@ def classify(dx, dy, width, height, dead_zone_x=DEAD_ZONE_X, dead_zone_y=DEAD_ZO
     """
     Turn a displacement from rest into a command.
 
-    Only one direction is ever returned. The wheelchair model treats speed as
-    persistent — up/down change it, left/right steer without altering it — so a
-    single command per frame is sufficient and matches how the frontend and the
-    original detector both behave.
+    Only one direction is ever returned. In the wheelchair model up/down change
+    speed and left/right steer without altering it, so a single command per
+    frame is sufficient and matches how the frontend and the original detector
+    both behave.
 
     The dominant axis wins, measured relative to each axis's own dead zone, so
     a mostly-sideways tilt does not register as "up" just because the vertical
