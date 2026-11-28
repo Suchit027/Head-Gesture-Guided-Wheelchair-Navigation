@@ -235,10 +235,33 @@ altering it. The detector emits one direction at a time (its classifier is an
 if/elif chain), so a model needing simultaneous throttle and steering would be
 undrivable.
 
-**Neutral coasts to a stop** (`COAST 0.3 m/s²`). Earlier docs claimed speed was
-fully persistent — "hold still, keep going" — but the model has always coasted
-on `none`. The docs now match the code. Whether head control *should* latch
-speed instead is an open decision (see [Known loose ends](#known-loose-ends)).
+**Neutral coasts to a stop — decided, do not latch speed.** On `none` the chair
+slows at `COAST 0.3 m/s²` and stops; to keep moving the user keeps holding
+"up" (or steering, which holds speed). Latching speed on neutral was considered
+and rejected:
+
+- **It is a dead-man's switch.** Moving needs a continuous, deliberate signal;
+  anything else stops the chair. With latching, a "slow down" gesture that goes
+  unrecognised leaves the chair accelerating or cruising — the dangerous
+  failure. With coasting, it stops whenever the user stops asking to go.
+- **Every tracking failure becomes a stop.** Lost face, bad lighting, a crashed
+  or hung backend all surface as `none`. This is not hypothetical: two bugs
+  fixed in this codebase (a capture thread dying with "up" frozen, and a hung
+  backend leaving the last command applied) would each have been a runaway
+  chair under latching.
+- **It matches the default on real chairs**: spring-return joysticks stop when
+  released. Latched-drive modes exist on some real controllers, but as opt-in
+  options with their own stop arrangements — not something to train by default.
+- **The cost is small.** Holding "up" needs only a slight chin lift: 12° to
+  start, and above 70 % of that (~8.4°) to keep going. For users who tire,
+  lower the `pitch` threshold rather than change this model.
+
+**The stop is a gentle drift, deliberately.** `COAST` is a third of `BRAKING`:
+from 0.8 m/s the chair takes ~2.7 s and ~1.1 m to stop. Raising it to stop
+sooner was considered and rejected — an abrupt stop on every return to neutral
+jolts the occupant, which is a hazard of its own. A quick stop is always
+available on demand by nodding down (`BRAKING 0.9 m/s²`, ~0.36 m from
+0.8 m/s).
 
 **Turn assist.** Holding left/right creeps up to 0.35 m/s, capped at half the
 session speed limit, and only when moving forwards — turning while reversing
@@ -474,11 +497,5 @@ static route.
   be installed. A packaged app (PyInstaller bundle of backend + `out/`) would
   remove that, at the cost of MediaPipe bundling work and code signing so
   macOS/Windows do not warn about an unsigned app.
-- **Open decision: should head control latch speed?** Today neutral coasts to a
-  stop, so a face-mode user must keep their chin raised to keep moving, which
-  takes their eyes off the screen. Latching speed on neutral would fix that,
-  but then stopping needs care — e.g. make "down" brake to exactly 0 and
-  require a fresh "down" to start reversing. Arrow keys should keep coasting
-  either way.
 - **Dead zone has no UI** (nor do face-mode thresholds). Tuning is a `curl` to
   `POST /settings`. A slider in the Head panel would be a natural addition.

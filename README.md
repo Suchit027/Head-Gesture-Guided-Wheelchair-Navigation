@@ -166,6 +166,11 @@ steering cost speed you would have to keep alternating between "accelerate" and
 slows gently (about 0.3 m/s every second) and stops; it does not keep going. To
 keep moving, keep the "up" gesture held — or keep steering, which holds speed.
 
+This is deliberate, for safety: the chair only moves while you are asking it
+to, so a missed gesture or a lost face makes it stop rather than run on, as a
+real wheelchair joystick stops when released. The stop is gentle rather than
+sudden so it does not jolt you; nod down to stop sooner.
+
 **Steering from a standstill creeps forward.** Holding left or right brings the
 chair up to a slow walk on its own, so getting round a corner does not mean
 alternating between "accelerate" and "turn". Tilting down always overrides it,
