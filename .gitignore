@@ -19,3 +19,6 @@ __pycache__/
 *.log
 .env
 .env.local
+
+# downloaded on first face-mode run (see backend/face_tracking.py)
+backend/models/

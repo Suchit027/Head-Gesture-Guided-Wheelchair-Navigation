@@ -13,6 +13,11 @@ try {
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Build to plain static files in out/, which the Python backend serves
+  // itself (see start.py). The app uses no server-side Next.js features, and
+  // this way the person running a session needs Python only — no Node server,
+  // no second port, no second terminal. `npm run dev` is unaffected.
+  output: "export",
   eslint: {
     ignoreDuringBuilds: true,
   },

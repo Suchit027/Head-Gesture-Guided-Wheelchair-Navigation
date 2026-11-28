@@ -31,17 +31,80 @@ lib/
   track-storage.ts     localStorage persistence + JSON import/export
   backend.ts           backend URLs, one place
 backend/
-  marker_tracking.py           detection, no Flask dependency
-  head_movement_detection.py   Flask server + process lifecycle
+  camera.py                    CameraTracker: camera ownership + capture loop
+  marker_tracking.py           green-ball method, no Flask dependency
+  face_tracking.py             markerless head-pose method, no Flask dependency
+  models/                      MediaPipe model, downloaded on first run (gitignored)
+  head_movement_detection.py   Flask server, --method selection, lifecycle
+lib/use-head-tracking.ts       backend polling — at page level, see below
 prototypes/          superseded experiments, nothing imports them
+start.py             one-command launcher: setup, build, run, open browser
+Start.command        double-click wrapper for start.py (macOS)
+Start.bat            double-click wrapper for start.py (Windows)
+out/                 static build of the frontend, served by the backend (gitignored)
 ```
 
 ## Architecture
 
 Two halves. The **Next.js + React Three Fiber frontend** is the simulator and
-route editor; the **Python/Flask + OpenCV backend** watches a green marker and
-reports a direction over HTTP. The frontend is fully usable without the backend
+route editor; the **Python/Flask + OpenCV backend** watches the head — a green
+marker or the bare face, chosen at launch — and reports a direction over HTTP. The frontend is fully usable without the backend
 — arrow keys drive.
+
+### How it runs: one process in production, two in development
+
+**Production (`start.py`).** The frontend is built with `output: "export"` into
+`out/`, plain static files, and the Flask backend serves them at `/`, beside its
+API. One process, one port (5001), no Node at runtime. This was chosen so a
+clinician can start a session by double-clicking `Start`, without managing two
+terminals. In this mode `lib/backend.ts` uses relative URLs (same origin).
+`/<path:path>` serves the build; Werkzeug matches the explicit API routes
+first. The backend's own check page moved from `/` to `/diagnostics`.
+
+`start.py` is **standard library only**, because it runs on a bare system
+Python before anything is installed. Each step is skipped when already done:
+
+- **Python environment:** `.venv` is (re)installed only when the SHA-256 of
+  `requirements.txt` changes (stamped in `.venv/.requirements.sha256`). It also
+  removes `opencv-python` if an old environment has it (the `cv2` clash, below).
+- **Node packages:** `npm ci`, not `npm install`, which rewrites the lockfile.
+  It runs only when the `package-lock.json` hash changes.
+- **Rebuild:** the frontend is rebuilt only when a source file is newer than
+  `out/index.html`. Without Node, an existing `out/` is used as is, so a copy
+  of the project shipped *with* `out/` needs no Node at all.
+- **Startup:** it waits for `/status` (up to 180 s, which covers the first-run
+  model download), warns if the camera did not open, then opens the browser. If
+  a backend is already answering on the port, it just opens the browser, which
+  makes a double double-click harmless.
+- **Shutdown** needs no extra code: Ctrl-C and closing the window signal both
+  processes, and if the launcher dies on its own, the backend's orphan watchdog
+  releases the camera (verified with `kill -9` on the launcher).
+
+**The heartbeat.** The page POSTs `/heartbeat` every 15 s. Since the backend now
+also *serves* the app, the idle timeout would otherwise kill a session where
+nobody polls, e.g. while drawing a route with head control off. Closing the tab
+stops the heartbeat, so the camera still goes off by itself afterwards.
+
+**Development.** Run the backend directly
+(`.venv/bin/python backend/head_movement_detection.py --method face`) and
+`npm run dev` for hot reload on :3000. `lib/backend.ts` then points at
+`http://localhost:5001` (CORS is on for this). `NEXT_PUBLIC_BACKEND_URL`
+overrides both modes, and `start.py` unsets it while building so a stray value
+cannot bake an absolute URL into `out/`.
+
+**Why not Docker:** Docker Desktop on macOS cannot reach the webcam at all, and
+on Windows only with USB-passthrough workarounds. It would also be a larger
+install than Python and Node together.
+
+### Head tracking state lives at page level
+
+`useHeadTracking` (polling) and the "driving" flag live in `app/page.tsx`, not
+in the Head panel. Radix tabs **unmount** inactive content, so when they lived
+in the panel, switching tabs silently stopped polling and dropped "driving",
+which left the chair dead. The poll has a 1 s timeout and only applies the newest
+response: a hung backend otherwise leaves the last command, e.g. "up", applied
+indefinitely. A response with `cameraOk: false` is treated as `none` whatever
+its `direction` says.
 
 ### `lib/track.ts` — track geometry
 
@@ -88,12 +151,80 @@ it reaches React. Camera modes: `chase` (damped, behind, aimed 4 m ahead),
 
 ### `backend/` — gesture detection
 
-`marker_tracking.py` has **no Flask dependency**, so detection is testable
+Neither tracker module has a **Flask dependency**, so detection is testable
 headlessly. **Keep it that way.**
 
-HSV segmentation → morphological open+close → largest sufficiently-round blob
-wins. Commands come from **displacement relative to a calibrated rest position**,
-never from fixed screen zones. Auto-calibrates after 15 stable frames.
+**Method selection.** `head_movement_detection.py --method marker|face`
+(or `GESTURE_METHOD`, flag wins; default `marker`) builds one tracker via
+`create_tracker()`. Routes only touch the shared interface — `direction`,
+`detected`, `calibrated`, `camera_ok`, `method`, plus `calibrate()`,
+`status()` and `apply_settings()` — so each method owns its own settings
+schema. `/head_direction` reports `method`, and the frontend adapts its copy and
+hides "Set neutral position" in face mode.
+
+**`camera.py` — `CameraTracker`.** Everything in
+[Camera lifecycle](#camera-lifecycle) lives here: main-thread open, backend
+order, capture thread, idle-safe release. Subclasses implement only
+`process(frame)`. A new method should subclass this, not copy it — the release
+behaviour took real debugging.
+
+The capture loop catches exceptions **per frame**. Before, one throwing frame
+ended the thread and left the last direction frozen, so a held "up" kept
+accelerating with nothing watching (reproduced; there is now a regression
+test). A failing frame now drops to `none` and logs the traceback once.
+
+**Marker method.** HSV segmentation → morphological open+close → largest
+sufficiently-round blob wins. Commands come from **displacement relative to a
+calibrated rest position**, never from fixed screen zones. Auto-calibrates after
+15 stable frames.
+
+**Face method — MediaPipe Face Landmarker** (Tasks API, `VIDEO` running mode,
+which tracks between frames rather than re-detecting). It fits 478 landmarks
+and reports a 4×4 facial transformation matrix; yaw/pitch/roll are read off its
+rotated axes — no Euler decomposition, so no rotation-order convention to get
+wrong. ~5.5 ms per 640×480 frame including the overlay, on an Apple-silicon
+laptop.
+
+- **Why MediaPipe and not OpenCV's YuNet — measured, not guessed.** The first
+  version used `cv2.FaceDetectorYN` (5 landmarks) + `solvePnP` against a
+  generic face. Rotating real face photos in-plane, YuNet's eye landmarks
+  followed tilt at roughly **half** the true angle (±20° → ~±10°) and leaked it
+  up to ~10° into pitch, so tilt-to-steer had to be disabled. On the same
+  photos MediaPipe tracked tilt ~1:1 (a 25° tilt read 25.7°) with 1–3° pitch
+  leakage, at similar speed. The cost is a heavy dependency (below).
+- **Sign conventions were verified on real photos two independent ways**: a
+  face normal built from MediaPipe's own 3D landmarks agreed in sign on every
+  axis, and roll matched the measured eye-line angle in the image. Mirroring a
+  photo flips yaw and roll and leaves pitch, as it should. MediaPipe's metric
+  space is **y up, z toward the viewer** — the opposite of image axes on two
+  axes, which is the trap if `pose_from_matrix()` is ever touched.
+- **Why no calibration:** it measures **rotation relative to the camera**, not
+  position, so it does not care where the user sits in frame. `calibrate()`
+  exists only to re-zero for an off-axis camera, and `calibrated` is always
+  true.
+- **Thresholds in degrees** (yaw 18, roll 15, pitch 12), with **hysteresis**: an
+  active command holds until the angle drops below 70 % of threshold, then the
+  same 3-frame commit and 0.3 s lost-target grace as marker mode. Turning and
+  tilting both steer; the one further past its threshold wins.
+- **Largest face wins** (up to 2 are tracked), and faces under 8 % of frame
+  width are ignored as background people.
+- **Why not the old prototype:** `prototypes/face_direction_tracker.py` used a
+  frontal-only LBP cascade, which loses the face mid-turn — exactly when a
+  command matters.
+- **The model is not committed.** Google states Apache-2.0 for the MediaPipe
+  SDK but not for the model bundle, so `ensure_model()` downloads it on first
+  use from Google's **versioned** URL, checks a pinned SHA-256, and writes it
+  via a `.part` file so an interrupted download never leaves a truncated model.
+  `FACE_MODEL=` overrides the path (e.g. for an offline machine).
+- **The `cv2` package clash.** MediaPipe depends on `opencv-contrib-python`,
+  which installs the same `cv2` module as `opencv-python`; with both installed
+  the last one wins silently. Requirements therefore use
+  `opencv-contrib-python>=4.8,<5` (a superset, so marker mode is unaffected),
+  and the server warns at startup if both are present — an old `.venv` upgraded
+  with `pip install -r` ends up exactly like that. Left alone, MediaPipe pulls
+  contrib **5.x**, hence the explicit 4.x pin.
+- **Old API is gone:** `mp.solutions.face_mesh`, which most tutorials use, no
+  longer exists in mediapipe 1.x; only `mediapipe.tasks` does.
 
 ## Design decisions worth not undoing
 
@@ -212,23 +343,40 @@ Each of these cost real debugging time.
    ("can not spin main run loop from other thread"). `open_camera()` must be
    called on the **main** thread; only the read loop is threaded. Opening it in
    the thread produced `cameraOk: false`.
-3. **OpenCV must stay on 4.x** — pinned `opencv-python>=4.8,<5`.
+3. **OpenCV must stay on 4.x, and be the contrib build** — pinned
+   `opencv-contrib-python>=4.8,<5`. Never add `opencv-python` alongside it; see
+   the face method notes for why.
 4. **The original requirements pins would not install on Python 3.12** (numpy
    1.21.2, opencv 4.5.3.56 predate it). Replaced with ranges, verified against
-   Flask 3.1.3 / flask-cors 6.0.5 / opencv 4.13.0.92 / numpy 2.5.1.
+   Flask 3.1.3 / flask-cors 6.0.5 / opencv 4.13.0.92 / numpy 2.5.1, and later
+   opencv-contrib 4.14.0.94 / mediapipe 1.2.3 / numpy 2.5.5.
 5. **Windows is reasoned about, not tested** — no Windows machine available. The
    camera-backend order (DirectShow → MSMF → default) addresses the known MSMF
    slowness but is unverified. `GET /status` names the backend actually used.
 
 ## Testing
 
-There is one committed test suite:
+There are two committed test suites:
 
 ```bash
 .venv/bin/python backend/test_marker_smoke.py    # 32 checks, no camera, no Flask
+.venv/bin/python backend/test_face_smoke.py      # 68 checks, no camera, no faces
 ```
 
-It drives `MarkerTracker.process()` with synthetic frames — calibration,
+`test_face_smoke.py` swaps MediaPipe for a stub that reports the transformation
+matrix for a **known** pose, so every check knows the true angle: matrix → angle
+conversion, classification and hysteresis, turn/tilt/nod gestures, lost-face
+grace, largest-face selection, re-centring, settings clamping, the model
+download's checksum and partial-file handling (offline, via `file://`), and
+`--method`/`GESTURE_METHOD` selection. It also loads the real model (downloading
+it on first run) to confirm it finds no face in blank or noisy frames.
+
+What it **cannot** prove is that the stub's convention matches MediaPipe's real
+output — the stub is built in the convention `pose_from_matrix()` assumes. That
+was checked on real photos (see the face method notes) and should be re-checked
+after any MediaPipe upgrade.
+
+`test_marker_smoke.py` drives `MarkerTracker.process()` with synthetic frames — calibration,
 all four gestures, the mirroring sense on both axes, dead-zone boundaries,
 hysteresis, blob rejection (red ball, speck, non-circular bar, smaller decoy),
 lost-marker grace, a retuned HSV window, and a noisy background. It derives its
@@ -291,5 +439,18 @@ npx next build        # clean
   history rewrite (`git filter-repo`), which breaks every existing clone — a
   deliberate decision for whoever owns the remote, not a cleanup task.
 - **Windows untested** (above).
-- **Dead zone has no UI.** Tuning is a `curl` to `POST /settings`. A slider in
+- **Face mode is untested on a live webcam in this repo's history** — verified
+  against synthetic poses and still photos only. Thresholds may want retuning
+  after real sessions.
+- **MediaPipe on Windows is unchecked**, on top of Windows being untested
+  generally.
+- **The launcher is verified on macOS only** (first run from nothing, second
+  run, double launch, Ctrl-C, `kill -9` of the launcher). `Start.bat` and the
+  Windows paths in `start.py` (`.venv\Scripts\python.exe`, `npm.cmd`) are
+  untested.
+- **No zero-install package yet.** Python, plus Node for the first build, must
+  be installed. A packaged app (PyInstaller bundle of backend + `out/`) would
+  remove that, at the cost of MediaPipe bundling work and code signing so
+  macOS/Windows do not warn about an unsigned app.
+- **Dead zone has no UI** (nor do face-mode thresholds). Tuning is a `curl` to `POST /settings`. A slider in
   the Head panel would be a natural addition.

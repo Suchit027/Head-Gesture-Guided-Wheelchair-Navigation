@@ -14,51 +14,12 @@ This module has no Flask dependency so the detection logic can be tested
 headlessly against synthetic frames.
 """
 
-import sys
-import threading
 import time
 
 import cv2
 import numpy as np
 
-
-def _capture_backends():
-    """
-    Capture backends to try, best first, for the current platform.
-
-    CAP_ANY is always last so that an unusual setup still gets OpenCV's own
-    default rather than no attempt at all.
-    """
-    if sys.platform == "win32":
-        # DirectShow first: MSMF is OpenCV's default on Windows but often takes
-        # several seconds to open a built-in webcam, or fails on it entirely.
-        return [
-            ("DirectShow", cv2.CAP_DSHOW),
-            ("Media Foundation", cv2.CAP_MSMF),
-            ("default", cv2.CAP_ANY),
-        ]
-    if sys.platform == "darwin":
-        return [("AVFoundation", cv2.CAP_AVFOUNDATION), ("default", cv2.CAP_ANY)]
-    return [("V4L2", cv2.CAP_V4L2), ("default", cv2.CAP_ANY)]
-
-
-def _camera_error_message():
-    """Platform-specific guidance for a camera that will not open."""
-    if sys.platform == "win32":
-        return (
-            "Could not open the camera. Check Settings > Privacy & security > "
-            "Camera, allow desktop apps to access it, and close any other app "
-            "using the webcam (Teams, Zoom, the Camera app)."
-        )
-    if sys.platform == "darwin":
-        return (
-            "Could not open the camera. On macOS, grant camera access to your "
-            "terminal in System Settings > Privacy & Security > Camera."
-        )
-    return (
-        "Could not open the camera. Check that /dev/video0 exists and that your "
-        "user is in the 'video' group."
-    )
+from camera import CameraTracker
 
 # Default HSV window for "green". Hue 40-90 covers yellow-green through cyan-
 # green; the saturation and value floors reject grey and near-black pixels that
@@ -184,23 +145,17 @@ def classify(dx, dy, width, height, dead_zone_x=DEAD_ZONE_X, dead_zone_y=DEAD_ZO
     return "down" if dy > 0 else "up"
 
 
-class MarkerTracker:
+class MarkerTracker(CameraTracker):
     """
-    Owns the camera and derives a gesture command from each frame.
+    Tracks a green ball on the user's head. Camera ownership and the capture
+    loop live in CameraTracker; this class only interprets frames.
+    """
 
-    A single instance runs on a background thread so that the camera is opened
-    exactly once. The previous implementation opened a capture inside the
-    video-stream request handler, so a second viewer — or a page refresh —
-    fought the first for the device, and no direction was produced at all when
-    nobody was watching the stream.
-    """
+    method = "marker"
+    describes = "green marker"
 
     def __init__(self, camera_index=0, mirror=True):
-        self.camera_index = camera_index
-        # Mirroring makes the preview behave like a mirror, so moving your head
-        # to your right moves the marker right on screen. Without it left and
-        # right are inverted, which for a training tool is worse than useless.
-        self.mirror = mirror
+        super().__init__(camera_index=camera_index, mirror=mirror)
 
         self.lower_green = list(DEFAULT_LOWER_GREEN)
         self.upper_green = list(DEFAULT_UPPER_GREEN)
@@ -208,36 +163,24 @@ class MarkerTracker:
         self.dead_zone_x = DEAD_ZONE_X
         self.dead_zone_y = DEAD_ZONE_Y
 
-        self.direction = "none"
-        self.detected = False
-        self.calibrated = False
         self.rest = None          # (x, y) rest position of the marker
         self.position = None      # smoothed current position
         self.radius = 0.0
-        self.frame_size = (0, 0)  # (width, height)
-        self.camera_ok = False
-        self.error = None
 
         self._candidate = "none"
         self._candidate_count = 0
         self._stable_detections = 0
         self._last_seen = 0.0
-        self._jpeg = None
-        self._capture = None
-        # An Event rather than a bool so that stop() called before the capture
-        # thread is first scheduled still stops it: a bool set to True at the
-        # top of run() would clobber the stop and loop forever.
-        self._stop_event = threading.Event()
-        self._thread = None
-        self._release_lock = threading.Lock()
 
     # -- calibration -------------------------------------------------------
 
     def calibrate(self):
         """Adopt the current marker position as the neutral rest position."""
-        if self.position is None:
+        # Snapshot: this runs on a request thread, beside the capture thread.
+        position = self.position
+        if position is None:
             return False
-        self.rest = tuple(self.position)
+        self.rest = tuple(position)
         self.calibrated = True
         self._candidate = "none"
         self._candidate_count = 0
@@ -266,6 +209,37 @@ class MarkerTracker:
         self._candidate_count = 0
         self.direction = "none"
 
+    def status(self):
+        return {
+            "rest": self.rest,
+            "position": self.position,
+            "hsv": {"lower": self.lower_green, "upper": self.upper_green},
+            "deadZone": {"x": self.dead_zone_x, "y": self.dead_zone_y},
+        }
+
+    def apply_settings(self, data):
+        """
+        Retune the colour window and the neutral zone. Each field is optional,
+        so either can be adjusted without disturbing the other.
+        """
+        lower = data.get("lower", self.lower_green)
+        upper = data.get("upper", self.upper_green)
+        if len(lower) != 3 or len(upper) != 3:
+            raise ValueError("lower and upper must each have 3 values")
+        self.set_hsv_range(lower, upper)
+
+        dead_zone = data.get("deadZone")
+        if dead_zone is not None:
+            self.set_dead_zone(
+                dead_zone.get("x", self.dead_zone_x),
+                dead_zone.get("y", self.dead_zone_y),
+            )
+
+        return {
+            "hsv": {"lower": self.lower_green, "upper": self.upper_green},
+            "deadZone": {"x": self.dead_zone_x, "y": self.dead_zone_y},
+        }
+
     # -- per-frame processing ---------------------------------------------
 
     def process(self, frame):
@@ -275,17 +249,8 @@ class MarkerTracker:
         Separated from the capture loop so tests can drive it with synthetic
         frames and no camera.
         """
-        if self.mirror:
-            frame = cv2.flip(frame, 1)
-        else:
-            # flip() already returns a new array; without it the annotations
-            # below would be drawn into the caller's frame. The capture loop
-            # never reuses a frame so this only shows up in tests, which is
-            # precisely the case this module is meant to support.
-            frame = frame.copy()
-
+        frame = self._prepare(frame)
         height, width = frame.shape[:2]
-        self.frame_size = (width, height)
 
         frame_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         position, radius, mask = detect_marker(
@@ -405,129 +370,3 @@ class MarkerTracker:
         )
 
         return frame
-
-    # -- capture loop ------------------------------------------------------
-
-    def open_camera(self):
-        """
-        Open the capture device. Returns True on success.
-
-        This must be called from the *main* thread on macOS. AVFoundation
-        raises its permission prompt on the main run loop, and OpenCV refuses
-        to request authorization from a worker thread ("can not spin main run
-        loop from other thread"), so opening the camera inside the capture
-        thread makes the first run fail even when the user would have granted
-        access.
-
-        Backends are tried in platform-appropriate order because OpenCV's
-        default choice is not reliable everywhere — most notably on Windows,
-        where MSMF is the default but frequently stalls for several seconds or
-        fails outright on built-in webcams.
-        """
-        for name, backend in _capture_backends():
-            capture = cv2.VideoCapture(self.camera_index, backend)
-
-            # isOpened() alone is not enough: some backends report success and
-            # then fail on the first read.
-            if capture.isOpened():
-                ok, _ = capture.read()
-                if ok:
-                    self._capture = capture
-                    self.camera_ok = True
-                    self.error = None
-                    print(f"Camera opened via {name}. Tracking green marker.")
-                    return True
-            capture.release()
-
-        self.camera_ok = False
-        self.error = _camera_error_message()
-        print(f"Error: {self.error}")
-        self._jpeg = self._placeholder_jpeg("No camera available")
-        self._capture = None
-        return False
-
-    def start(self):
-        """
-        Run the capture loop on a background thread. Returns True if it started.
-
-        The camera must already be open — see open_camera() for why that has to
-        happen on the main thread. The thread is a daemon so that a hard exit
-        can never hang on it, but stop() joins it explicitly, because on the
-        ordinary shutdown path we want the device released deliberately rather
-        than left for the kernel to reclaim.
-        """
-        if self._capture is None or self._thread is not None:
-            return False
-
-        self._thread = threading.Thread(
-            target=self.run, daemon=True, name="marker-capture"
-        )
-        self._thread.start()
-        return True
-
-    def run(self):
-        """Capture loop. Safe to run on a background thread once the camera is open."""
-        if self._capture is None:
-            return
-
-        try:
-            while not self._stop_event.is_set():
-                ok, frame = self._capture.read()
-                if not ok:
-                    time.sleep(0.05)
-                    continue
-
-                annotated = self.process(frame)
-                ok, buffer = cv2.imencode(".jpg", annotated)
-                if ok:
-                    self._jpeg = buffer.tobytes()
-        finally:
-            self._release()
-
-    def stop(self, timeout=2.0):
-        """
-        Stop tracking and release the camera.
-
-        Idempotent, and safe to call from a signal handler or a watchdog
-        thread — which is the point: this is what turns the camera light off
-        when the process is told to go away.
-
-        The capture thread is joined first so the device is released by the
-        thread that owns it. If it is still inside a blocking read() when the
-        timeout expires, the release is deliberately *not* forced: tearing a
-        capture down underneath an in-flight read crashes the AVFoundation and
-        MSMF backends, and process exit closes the handle anyway.
-        """
-        self._stop_event.set()
-
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
-            if thread.is_alive():
-                return False
-
-        self._thread = None
-        self._release()
-        return True
-
-    def _release(self):
-        """Release the capture device. Safe from any thread, any number of times."""
-        with self._release_lock:
-            capture = self._capture
-            self._capture = None
-
-        if capture is not None:
-            capture.release()
-            self.camera_ok = False
-
-    def latest_jpeg(self):
-        return self._jpeg
-
-    @staticmethod
-    def _placeholder_jpeg(message):
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        cv2.putText(
-            frame, message, (60, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2
-        )
-        ok, buffer = cv2.imencode(".jpg", frame)
-        return buffer.tobytes() if ok else b""

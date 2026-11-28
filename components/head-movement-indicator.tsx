@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import {
@@ -14,93 +14,57 @@ import {
   Play,
   Pause,
 } from "lucide-react"
-import { CALIBRATE_URL, HEAD_DIRECTION_URL, type HeadDirectionResponse } from "@/lib/backend"
+import { CALIBRATE_URL, type TrackingMethod } from "@/lib/backend"
+import type { TrackerState } from "@/lib/use-head-tracking"
 
+/**
+ * Presentational: polling and the "driving" flag live in the page (see
+ * useHeadTracking), because this panel sits in a tab and Radix unmounts
+ * inactive tabs — state kept here was silently lost on every tab switch.
+ */
 interface HeadMovementIndicatorProps {
   isActive: boolean
   onToggle: () => void
+  /** Whether head gestures are currently driving the chair. */
+  driving: boolean
+  onToggleDriving: () => void
+  trackerState: TrackerState
+  method: TrackingMethod
+  /** Latest direction reported by the backend. */
+  headDirection: string
+  /** Direction actually being applied to the chair. */
   direction: string
   onDirectionChange: (direction: string) => void
 }
-
-/** What the tracker is currently able to do, for display. */
-type TrackerState =
-  | "disconnected"
-  | "unreachable"
-  | "no-camera"
-  | "no-marker"
-  | "calibrating"
-  | "tracking"
 
 const STATE_LABELS: Record<TrackerState, { text: string; tone: string }> = {
   disconnected: { text: "Disconnected", tone: "text-slate-400" },
   unreachable: { text: "Cannot reach the tracking backend", tone: "text-red-400" },
   "no-camera": { text: "Backend running, but no camera", tone: "text-red-400" },
-  "no-marker": { text: "Green marker not visible", tone: "text-amber-400" },
+  "not-visible": { text: "Green marker not visible", tone: "text-amber-400" },
   calibrating: { text: "Hold still — calibrating…", tone: "text-amber-400" },
   tracking: { text: "Tracking", tone: "text-green-500" },
+}
+
+function stateLabel(state: TrackerState, method: TrackingMethod) {
+  if (state === "not-visible" && method === "face") {
+    return { ...STATE_LABELS[state], text: "Face not visible — face the camera" }
+  }
+  return STATE_LABELS[state]
 }
 
 export default function HeadMovementIndicator({
   isActive,
   onToggle,
+  driving,
+  onToggleDriving,
+  trackerState,
+  method,
+  headDirection,
   direction,
   onDirectionChange,
 }: HeadMovementIndicatorProps) {
-  const [simulationActive, setSimulationActive] = useState(false)
-  const [headDirection, setHeadDirection] = useState("none")
-  const [trackerState, setTrackerState] = useState<TrackerState>("disconnected")
   const [calibrateMessage, setCalibrateMessage] = useState<string | null>(null)
-
-  // Poll the tracking backend while head control is enabled.
-  useEffect(() => {
-    if (!isActive) {
-      setTrackerState("disconnected")
-      return
-    }
-
-    let cancelled = false
-
-    const poll = async () => {
-      try {
-        const response = await fetch(HEAD_DIRECTION_URL)
-        const data: HeadDirectionResponse = await response.json()
-        if (cancelled) return
-
-        setTrackerState(
-          !data.cameraOk
-            ? "no-camera"
-            : !data.detected
-              ? "no-marker"
-              : !data.calibrated
-                ? "calibrating"
-                : "tracking",
-        )
-
-        const next = data.direction ?? "none"
-        setHeadDirection(next)
-        if (simulationActive) onDirectionChange(next)
-      } catch (error) {
-        if (cancelled) return
-        console.error("Error fetching marker tracking data:", error)
-        setTrackerState("unreachable")
-
-        // Stop the chair rather than inventing input. Feeding random
-        // directions here would let a whole training session run on noise
-        // while looking exactly like a working one.
-        setHeadDirection("none")
-        if (simulationActive) onDirectionChange("none")
-      }
-    }
-
-    const interval = setInterval(poll, 200)
-    poll()
-
-    return () => {
-      cancelled = true
-      clearInterval(interval)
-    }
-  }, [isActive, simulationActive, onDirectionChange])
 
   const handleCalibrate = async () => {
     setCalibrateMessage(null)
@@ -115,18 +79,9 @@ export default function HeadMovementIndicator({
     }
   }
 
-  const handleToggleSimulation = () => {
-    setSimulationActive(!simulationActive)
-    if (!simulationActive) {
-      onDirectionChange("none")
-    }
-  }
-
   const handleManualDirection = (dir: string) => {
-    setHeadDirection(dir)
-
-    // Only update the actual direction if simulation is active
-    if (simulationActive) {
+    // Only update the actual direction if gestures are driving the chair.
+    if (driving) {
       if (dir === direction) {
         onDirectionChange("none")
       } else {
@@ -146,16 +101,26 @@ export default function HeadMovementIndicator({
         <div className="text-sm text-center">
           <p>
             Status:{" "}
-            <span className={STATE_LABELS[trackerState].tone}>
-              {STATE_LABELS[trackerState].text}
+            <span className={stateLabel(trackerState, method).tone}>
+              {stateLabel(trackerState, method).text}
             </span>
           </p>
           {trackerState === "unreachable" && (
             <p className="text-xs text-slate-500 mt-1">
-              Start it with{" "}
+              Start everything with{" "}
+              <code className="text-slate-400">python3 start.py</code> (or
+              double-click <b>Start</b>), or the backend alone with{" "}
               <code className="text-slate-400">
-                python3 backend/head_movement_detection.py
+                python3 backend/head_movement_detection.py --method face
               </code>
+              .
+            </p>
+          )}
+          {isActive && trackerState !== "unreachable" && (
+            <p className="text-xs text-slate-500 mt-1">
+              {method === "face"
+                ? "Markerless: turn or tilt your head to steer, nod to change speed."
+                : "Green marker: tilt your head to move the ball out of the yellow box."}
             </p>
           )}
         </div>
@@ -219,7 +184,11 @@ export default function HeadMovementIndicator({
             </Button>
           </div>
 
-          {isActive && (
+          {/* Face mode measures head rotation relative to the camera, so it has
+              no neutral position to record. Re-centring still exists on the
+              backend for an off-axis camera, but offering it here would make
+              an optional step look like a required one. */}
+          {isActive && method === "marker" && (
             <>
               <Button
                 variant="outline"
@@ -241,11 +210,11 @@ export default function HeadMovementIndicator({
 
           {isActive && (
             <Button
-              variant={simulationActive ? "default" : "outline"}
+              variant={driving ? "default" : "outline"}
               className="w-full"
-              onClick={handleToggleSimulation}
+              onClick={onToggleDriving}
             >
-              {simulationActive ? (
+              {driving ? (
                 <>
                   <Pause className="h-4 w-4 mr-2" />
                   Stop Simulation
@@ -270,7 +239,7 @@ export default function HeadMovementIndicator({
             </p>
             <p className="text-xs text-slate-400 mt-1">
               {isActive
-                ? simulationActive
+                ? driving
                   ? "Head movement controls are active"
                   : "Head movement detected but not controlling car (click Start Simulation)"
                 : "Head movement detection is disabled"}

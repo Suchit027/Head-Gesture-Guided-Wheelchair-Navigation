@@ -6,8 +6,8 @@ import { ThemeProvider } from "@/components/theme-provider"
 const inter = Inter({ subsets: ["latin"] })
 
 export const metadata = {
-  title: "Car Driving Simulation",
-  description: "A 3D car driving simulation with head movement controls",
+  title: "Wheelchair Gesture Training",
+  description: "Practise driving a head-gesture-controlled wheelchair in 3D",
     generator: 'v0.dev'
 }
 

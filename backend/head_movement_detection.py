@@ -1,19 +1,39 @@
 """
 Gesture detection server for the wheelchair training simulator.
 
-Tracks a green marker mounted on the user's head and exposes the resulting
-command over HTTP for the frontend to consume.
+Watches the user's head and exposes the resulting command over HTTP for the
+frontend to consume. How the head is watched is chosen at launch:
 
-    python3 backend/head_movement_detection.py
+    python3 backend/head_movement_detection.py                  # green ball
+    python3 backend/head_movement_detection.py --method face    # no ball
 
-Run it from the repository root. Endpoints:
+  marker  a green ball on the head, tracked by colour (marker_tracking.py).
+          Needs a neutral position recorded each session.
+  face    markerless: MediaPipe face landmarks -> head rotation
+          (face_tracking.py). Needs nothing on the head and no calibration.
+          Downloads its 3.7 MB model on first use.
 
+GESTURE_METHOD=face in the environment does the same as --method face.
+
+Most people should not run this directly: `python3 start.py` at the repository
+root sets everything up, builds the simulator if needed, runs this server and
+opens the browser.
+
+Endpoints:
+
+    GET  /                the simulator (static build in out/, served here)
+    GET  /diagnostics     the backend's own tracking check page
     GET  /video_feed      annotated MJPEG stream
-    GET  /head_direction  {"direction": "left"|"right"|"up"|"down"|"none", ...}
-    POST /calibrate       adopt the marker's current position as neutral
+    GET  /head_direction  {"direction": "left"|"right"|"up"|"down"|"none",
+                           "method": "marker"|"face", ...}
+    POST /calibrate       adopt the current head position/pose as neutral
+                          (required for marker, optional for face)
     GET  /status          camera, detection and calibration state
-    POST /settings        adjust the HSV window for the marker colour
+    POST /settings        retune the active method (see README, Tuning)
+    POST /heartbeat       "the app is still open" — keeps the idle timeout off
 """
+
+import argparse
 
 import atexit
 import os
@@ -22,7 +42,7 @@ import sys
 import threading
 import time
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from marker_tracking import (
@@ -36,7 +56,58 @@ from marker_tracking import (
 app = Flask(__name__)
 CORS(app)
 
-tracker = MarkerTracker(camera_index=0, mirror=True)
+METHODS = ("marker", "face")
+
+# The simulator's static build (`next build` with output: "export"). Served at
+# / so a session needs one process and one address. Absent under `npm run dev`,
+# where the Next.js dev server serves the app instead.
+FRONTEND_DIR = os.environ.get(
+    "FRONTEND_DIR",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "out"),
+)
+
+
+def create_tracker(method, camera_index=0):
+    """Build the tracker for a gesture method. Imported lazily so marker mode
+    never loads MediaPipe."""
+    if method == "face":
+        try:
+            import mediapipe  # noqa: F401 - only probing that it is installed
+        except ImportError as exc:
+            raise RuntimeError(
+                "Face mode needs MediaPipe: pip install -r backend/requirements.txt"
+            ) from exc
+        from face_tracking import FaceTracker
+        return FaceTracker(camera_index=camera_index, mirror=True)
+    return MarkerTracker(camera_index=camera_index, mirror=True)
+
+
+def warn_on_conflicting_opencv():
+    """
+    opencv-python and opencv-contrib-python install the same `cv2` module over
+    each other. An environment created before face mode switched to MediaPipe
+    has opencv-python, and `pip install -r` adds contrib beside it rather than
+    replacing it — so check, because the symptom is otherwise baffling.
+    """
+    from importlib import metadata
+
+    installed = []
+    for dist in ("opencv-python", "opencv-contrib-python"):
+        try:
+            installed.append(f"{dist} {metadata.version(dist)}")
+        except metadata.PackageNotFoundError:
+            pass
+    if len(installed) > 1:
+        print(
+            "Warning: both " + " and ".join(installed) + " are installed and "
+            "overwrite each other's cv2. Fix with:\n"
+            "  pip uninstall -y opencv-python opencv-contrib-python && "
+            "pip install -r backend/requirements.txt"
+        )
+
+
+# Assigned in __main__ once the launch arguments are known.
+tracker = None
 
 # Seconds without a single client request before the server gives the camera
 # back. 0 disables it. This is the backstop that makes the camera light follow
@@ -102,6 +173,7 @@ def head_direction():
     """
     return jsonify({
         "direction": tracker.direction,
+        "method": tracker.method,
         "detected": tracker.detected,
         "calibrated": tracker.calibrated,
         "cameraOk": tracker.camera_ok,
@@ -111,71 +183,141 @@ def head_direction():
 @app.route("/calibrate", methods=["POST"])
 def calibrate():
     if tracker.calibrate():
-        return jsonify({"ok": True, "rest": tracker.rest})
+        return jsonify({"ok": True, **tracker.status()})
+    subject = "face" if tracker.method == "face" else "marker"
     return jsonify({
         "ok": False,
-        "error": "No marker visible to calibrate against.",
+        "error": f"No {subject} visible to calibrate against.",
     }), 409
 
 
 @app.route("/status")
 def status():
     return jsonify({
+        "method": tracker.method,
         "cameraOk": tracker.camera_ok,
         "error": tracker.error,
         "detected": tracker.detected,
         "calibrated": tracker.calibrated,
         "direction": tracker.direction,
-        "rest": tracker.rest,
-        "position": tracker.position,
         "frameSize": tracker.frame_size,
-        "hsv": {"lower": tracker.lower_green, "upper": tracker.upper_green},
-        "deadZone": {"x": tracker.dead_zone_x, "y": tracker.dead_zone_y},
+        **tracker.status(),
     })
 
 
 @app.route("/settings", methods=["POST"])
 def settings():
     """
-    Retune the marker colour window and the size of the neutral zone.
+    Retune the active method. Everything here only reveals itself on site.
 
-    Both are things that only reveal themselves on site: green detection
-    depends entirely on the room's lighting, and the right dead zone depends on
-    how much neck movement the user has and how far they sit from the camera.
-    Each field is optional, so either can be adjusted without disturbing the
-    other.
+    marker  {"lower": [h,s,v], "upper": [h,s,v], "deadZone": {"x": .., "y": ..}}
+            Green detection depends on the room's lighting; the right dead zone
+            on the user's neck movement and distance from the camera.
+    face    {"thresholds": {"yaw": deg, "pitch": deg, "roll": deg},
+             "resetCalibration": true}
+            Degrees of head rotation needed per command; 0 disables an axis.
+
+    Each field is optional, so one can be adjusted without disturbing another.
     """
     data = request.get_json(silent=True) or {}
-    lower = data.get("lower", tracker.lower_green)
-    upper = data.get("upper", tracker.upper_green)
-    dead_zone = data.get("deadZone")
-
     try:
-        if len(lower) != 3 or len(upper) != 3:
-            raise ValueError("lower and upper must each have 3 values")
-        tracker.set_hsv_range(lower, upper)
-
-        if dead_zone is not None:
-            tracker.set_dead_zone(
-                dead_zone.get("x", tracker.dead_zone_x),
-                dead_zone.get("y", tracker.dead_zone_y),
-            )
+        current = tracker.apply_settings(data)
     except (AttributeError, TypeError, ValueError) as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, **current})
 
-    return jsonify({
-        "ok": True,
-        "hsv": {"lower": tracker.lower_green, "upper": tracker.upper_green},
-        "deadZone": {"x": tracker.dead_zone_x, "y": tracker.dead_zone_y},
-    })
+
+@app.route("/heartbeat", methods=["POST"])
+def heartbeat():
+    """The simulator pings this while it is open; before_request records it."""
+    return jsonify({"ok": True})
+
+
+def _frontend_file(path):
+    """Resolve a request path to a file in the static build, or None."""
+    if not os.path.isdir(FRONTEND_DIR):
+        return None
+    for candidate in (path, f"{path}.html", os.path.join(path, "index.html")):
+        full = os.path.realpath(os.path.join(FRONTEND_DIR, candidate))
+        # realpath + prefix check: never serve anything outside the build.
+        if full.startswith(os.path.realpath(FRONTEND_DIR) + os.sep) and os.path.isfile(full):
+            return os.path.relpath(full, FRONTEND_DIR)
+    return None
+
+
+def _send_frontend(relative):
+    response = send_from_directory(FRONTEND_DIR, relative)
+    if relative.endswith(".html"):
+        # The HTML names hashed asset files; a cached copy from before a
+        # rebuild would point at files that no longer exist.
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.route("/")
 def index():
+    relative = _frontend_file("index.html")
+    if relative is not None:
+        return _send_frontend(relative)
+    return """
+    <html><body style="font-family: system-ui, sans-serif; background: #0f172a;
+                       color: #e2e8f0; text-align: center; margin-top: 60px">
+        <h1>The simulator has not been built</h1>
+        <p>Run <code>python3 start.py</code> from the repository root, which
+           builds it, or <code>npm run build</code> and reload this page.</p>
+        <p>The tracking itself is running &mdash; check it at
+           <a style="color: #93c5fd" href="/diagnostics">/diagnostics</a>.</p>
+    </body></html>
+    """
+
+
+@app.route("/<path:path>")
+def frontend_asset(path):
+    # Flask matches the API routes above first; this only sees everything else.
+    relative = _frontend_file(path)
+    if relative is not None:
+        return _send_frontend(relative)
+    not_found = _frontend_file("404.html")
+    if not_found is not None:
+        return _send_frontend(not_found), 404
+    return "Not found", 404
+
+
+@app.route("/diagnostics")
+def diagnostics():
+    if tracker.method == "face":
+        title = "Face Tracking (markerless)"
+        button = "Re-centre (optional)"
+        hint = """
+            No marker and no calibration: commands come from how far your head
+            is <b>turned</b>, <b>tilted</b> or <b>nodded</b>, in degrees, so it works
+            wherever you sit in the frame. The inset bottom-right is a joystick
+            view &mdash; push the red dot out of the yellow square to steer.
+            Thresholds are tunable via POST /settings with
+            <code>{"thresholds": {"yaw": 18, "roll": 15, "pitch": 12}}</code>.
+            Re-centre only if the camera is well off to one side.
+        """
+    else:
+        title = "Green Marker Tracking"
+        button = "Recalibrate (centre the marker first)"
+        hint = f"""
+            The yellow box is the dead zone around your neutral head position.
+            Move the marker past its edge to steer. If it feels twitchy make the
+            box bigger; if steering is hard work make it smaller &mdash;
+            POST /settings with
+            <code>{{"deadZone": {{"x": 0.12, "y": 0.10}}}}</code> (fractions of
+            the frame, currently {DEAD_ZONE_X} / {DEAD_ZONE_Y}).
+            The inset in the corner shows what the colour filter sees &mdash; if
+            the ball is not a solid white blob there, the lighting or the HSV
+            range needs adjusting, also via POST /settings (defaults:
+            lower {list(DEFAULT_LOWER_GREEN)}, upper {list(DEFAULT_UPPER_GREEN)}).
+        """
+    subject = "face" if tracker.method == "face" else "marker"
+
     return f"""
     <html>
     <head>
-        <title>Green Marker Tracking</title>
+        <title>{title}</title>
         <style>
             body {{ font-family: system-ui, sans-serif; text-align: center;
                    margin-top: 40px; background: #0f172a; color: #e2e8f0; }}
@@ -189,25 +331,14 @@ def index():
         </style>
     </head>
     <body>
-        <h1>Green Marker Tracking</h1>
+        <h1>{title}</h1>
         <div class="state">
             Direction: <b id="direction">…</b> &nbsp;|&nbsp;
             <span id="state"></span>
         </div>
         <img src="/video_feed" alt="Annotated video" width="640" height="480" />
-        <p><button onclick="recalibrate()">Recalibrate (centre the marker first)</button></p>
-        <p class="hint">
-            The yellow box is the dead zone around your neutral head position.
-            Move the marker past its edge to steer. If it feels twitchy make the
-            box bigger; if steering is hard work make it smaller &mdash;
-            POST /settings with
-            <code>{{"deadZone": {{"x": 0.12, "y": 0.10}}}}</code> (fractions of
-            the frame, currently {DEAD_ZONE_X} / {DEAD_ZONE_Y}).
-            The inset in the corner shows what the colour filter sees &mdash; if
-            the ball is not a solid white blob there, the lighting or the HSV
-            range needs adjusting, also via POST /settings (defaults:
-            lower {list(DEFAULT_LOWER_GREEN)}, upper {list(DEFAULT_UPPER_GREEN)}).
-        </p>
+        <p><button onclick="recalibrate()">{button}</button></p>
+        <p class="hint">{hint}</p>
         <script>
             async function recalibrate() {{
                 const r = await fetch('/calibrate', {{ method: 'POST' }});
@@ -219,7 +350,7 @@ def index():
                 document.getElementById('direction').textContent = d.direction;
                 document.getElementById('state').textContent =
                     !d.cameraOk ? 'no camera'
-                    : !d.detected ? 'marker not visible'
+                    : !d.detected ? '{subject} not visible'
                     : !d.calibrated ? 'calibrating…'
                     : 'tracking';
             }}, 200);
@@ -338,14 +469,47 @@ def watch_for_idleness(timeout_seconds, poll_seconds=5.0):
     return thread
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Head gesture tracking server for the wheelchair simulator."
+    )
+    parser.add_argument(
+        "--method",
+        choices=METHODS,
+        default=os.environ.get("GESTURE_METHOD", "marker"),
+        help="marker: green ball on the head (needs a neutral position). "
+             "face: markerless head-pose tracking, no calibration. "
+             "Default: $GESTURE_METHOD, else marker.",
+    )
+    parser.add_argument(
+        "--camera",
+        type=int,
+        default=int(os.environ.get("CAMERA_INDEX", "0")),
+        help="Camera to use: 0 is the built-in one, 1 usually a USB webcam. "
+             "Default: $CAMERA_INDEX, else 0.",
+    )
+    args = parser.parse_args(argv)
+    if args.method not in METHODS:  # an unknown GESTURE_METHOD bypasses choices
+        parser.error(f"unknown method {args.method!r}; choose from {', '.join(METHODS)}")
+    return args
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    warn_on_conflicting_opencv()
+    try:
+        tracker = create_tracker(args.method, camera_index=args.camera)
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f"Error: {exc}")
+
     # Not port 5000: on macOS the AirPlay Receiver binds it and answers every
     # request with 403, which looks exactly like a broken backend.
     # Override with PORT=... if 5001 is taken too.
     port = int(os.environ.get("PORT", "5001"))
 
-    print("Starting green marker tracking server...")
-    print(f"  Overview:    http://localhost:{port}/")
+    print(f"Starting {tracker.describes} tracking server (--method {tracker.method})...")
+    print(f"  Simulator:   http://localhost:{port}/")
+    print(f"  Diagnostics: http://localhost:{port}/diagnostics")
     print(f"  Video feed:  http://localhost:{port}/video_feed")
     print(f"  Direction:   http://localhost:{port}/head_direction")
 

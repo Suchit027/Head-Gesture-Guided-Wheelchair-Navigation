@@ -9,6 +9,8 @@ import TrackEditor from "@/components/track-editor"
 import HeadMovementIndicator from "@/components/head-movement-indicator"
 import SpeedControls from "@/components/speed-controls"
 import VideoFeed from "@/components/video-feed"
+import { useHeadTracking } from "@/lib/use-head-tracking"
+import { HEARTBEAT_URL } from "@/lib/backend"
 import { BUILTIN_TRACKS, type TrackSpec } from "@/lib/track"
 import {
   deleteTrack,
@@ -55,7 +57,26 @@ export default function Home() {
 
   const [direction, setDirection] = useState("none")
   const [isHeadControlActive, setIsHeadControlActive] = useState(false)
+  // Separate from isHeadControlActive so the user can watch detection before
+  // handing it the chair. Lives here, not in the Head panel, so that switching
+  // tabs (which unmounts the panel) cannot silently drop it.
+  const [isHeadDriving, setIsHeadDriving] = useState(false)
+  const headTracking = useHeadTracking(isHeadControlActive)
+  const headDriving = isHeadControlActive && isHeadDriving
   const [telemetry, setTelemetry] = useState<Telemetry>(EMPTY_TELEMETRY)
+
+  // Tells the backend this app is still open. The backend releases the camera
+  // and exits after IDLE_TIMEOUT with no requests — and since it also serves
+  // this page, that would kill the app while someone was, say, drawing a route
+  // with head control off. Closing the tab stops the heartbeat, so the camera
+  // still goes off on its own afterwards. 15 s stays under the idle timeout
+  // even with browsers throttling background-tab timers to once a minute.
+  useEffect(() => {
+    const beat = () => fetch(HEARTBEAT_URL, { method: "POST" }).catch(() => {})
+    beat()
+    const interval = setInterval(beat, 15_000)
+    return () => clearInterval(interval)
+  }, [])
 
   // localStorage is only available in the browser, so saved tracks load after
   // mount rather than during the initial render.
@@ -106,11 +127,26 @@ export default function Home() {
   }
 
   const toggleHeadControl = () => {
-    setIsHeadControlActive((active) => {
-      if (active) setDirection("none")
-      return !active
-    })
+    // Side effects stay out of the state updater: React may call updaters
+    // twice in development, and they are meant to be pure.
+    if (isHeadControlActive) {
+      setDirection("none")
+      setIsHeadDriving(false)
+    }
+    setIsHeadControlActive(!isHeadControlActive)
   }
+
+  const toggleHeadDriving = () => {
+    setIsHeadDriving((driving) => !driving)
+    setDirection("none")
+  }
+
+  // Feed the backend's direction to the chair while gestures are driving it.
+  // useHeadTracking already reports "none" when the backend is unreachable,
+  // so this never invents input.
+  useEffect(() => {
+    if (headDriving) setDirection(headTracking.headDirection)
+  }, [headDriving, headTracking.headDirection])
 
   // Identity-stable so the simulation's effect dependencies do not churn.
   const handleTelemetry = useCallback((next: Telemetry) => setTelemetry(next), [])
@@ -129,7 +165,7 @@ export default function Home() {
             direction={direction}
             maxSpeed={maxSpeed}
             cameraMode={cameraMode}
-            keyboardControls={!isHeadControlActive}
+            keyboardControls={!headDriving}
             paused={paused}
             resetToken={resetToken}
             onTelemetry={handleTelemetry}
@@ -144,9 +180,17 @@ export default function Home() {
             />
           </div>
 
-          {!isHeadControlActive && (
+          {!headDriving && (
             <div className="absolute top-4 left-4 text-xs text-slate-400 bg-slate-900/70 rounded px-3 py-2">
-              Arrow keys drive while head control is off
+              Arrow keys drive while head control is not driving
+            </div>
+          )}
+
+          {/* The easy-to-miss state: gestures are detected (the Head panel
+              shows them) but nothing is sent to the chair yet. */}
+          {isHeadControlActive && !isHeadDriving && (
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 text-sm text-amber-200 bg-amber-900/80 border border-amber-700 rounded px-4 py-2">
+              Head tracking is on but not driving — press <b>Start Simulation</b> in the Head tab
             </div>
           )}
         </div>
@@ -212,6 +256,11 @@ export default function Home() {
               <HeadMovementIndicator
                 isActive={isHeadControlActive}
                 onToggle={toggleHeadControl}
+                driving={isHeadDriving}
+                onToggleDriving={toggleHeadDriving}
+                trackerState={headTracking.trackerState}
+                method={headTracking.method}
+                headDirection={headTracking.headDirection}
                 direction={direction}
                 onDirectionChange={setDirection}
               />
