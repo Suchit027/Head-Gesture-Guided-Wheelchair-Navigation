@@ -42,7 +42,7 @@ hide the face.
 
 | | |
 |---|---|
-| **Python** | 3.9 or newer — from [python.org](https://www.python.org/downloads/) (on Windows, tick *Add python.exe to PATH*) |
+| **Python** | 3.9 or newer — from [python.org](https://www.python.org/downloads/) (on Windows, tick *Add python.exe to PATH*). On Windows, `Install.bat` installs it for you. |
 | **Node.js** | 18 or newer, from [nodejs.org](https://nodejs.org) — needed **once**, to build the simulator. Not needed at all if your copy of the project already has an `out` folder. |
 | **Webcam** | any built-in or USB camera |
 | **Internet** | for the first start only (downloads packages and the face model) |
@@ -58,6 +58,16 @@ behind you.
 ---
 
 ## Starting the simulator
+
+**Windows, first time: double-click `Install.bat`** in the project folder. It
+sets up everything face mode needs: Python, Node.js (only if the simulator is
+not built yet), the `.venv` Python environment with its packages, the simulator
+build and the face model. It checks for each one first and installs only what
+is missing — an existing 64-bit Python 3.9–3.12 or Node.js 18+ is used as is.
+The first run takes several minutes and needs the internet; Windows may ask for
+permission once, if Node.js has to be installed. Running it again is harmless.
+If it stops with an error, `install.log` in the project folder has the details.
+Then start the simulator with `Start.bat`, as below.
 
 **Double-click `Start.command`** (macOS) or **`Start.bat`** (Windows) in the
 project folder. That's it.
@@ -320,5 +330,5 @@ it used (`Camera opened via …`). On Windows it tries DirectShow before Media F
 because MSMF is OpenCV's default there but often takes several seconds to open a
 built-in webcam, or fails on it entirely.
 
-> Windows support — including `Start.bat` — is implemented and reasoned about
+> Windows support — including `Install.bat` and `Start.bat` — is implemented and reasoned about
 > but **has not been tested on a Windows machine**.

@@ -41,6 +41,8 @@ prototypes/          superseded experiments, nothing imports them
 start.py             one-command launcher: setup, build, run, open browser
 Start.command        double-click wrapper for start.py (macOS)
 Start.bat            double-click wrapper for start.py (Windows)
+Install.bat          double-click wrapper for install.ps1 (bypasses execution policy)
+install.ps1          Windows first-time installer, face mode: Python, Node, .venv, build, model
 out/                 static build of the frontend, served by the backend (gitignored)
 ```
 
@@ -79,6 +81,26 @@ Python before anything is installed. Each step is skipped when already done:
 - **Shutdown** needs no extra code: Ctrl-C and closing the window signal both
   processes, and if the launcher dies on its own, the backend's orphan watchdog
   releases the camera (verified with `kill -9` on the launcher).
+
+**Windows installer (`install.ps1`).** For clinicians who have nothing
+installed. Face mode only — marker mode needs no extra install, but its ball
+setup is a person's job, not a script's. Every step checks before it
+installs. An existing Python is reused only if it is **64-bit x86 and
+3.9–3.12** (`$PyAccepted`, preferring 3.12, the version `requirements.txt` is
+verified against): MediaPipe ships only 64-bit x86 Windows wheels for a
+limited range of Python versions, so "whatever Python is newest" is the
+likeliest way for the install to fail. With none, it installs **Python 3.12
+x64** — x64 on ARM PCs too, where it runs emulated. Python comes from winget (`--scope user`, no admin) with a python.org
+installer fallback; Node.js LTS from winget with a nodejs.org MSI fallback
+(the only step that asks for admin), and only when `out/index.html` is
+missing; an existing Node 18+ is used. An existing `.venv` is kept if its
+Python passes the same check, and replaced otherwise. It then runs
+`start.py --setup-only` *with the venv's Python*, so the requirements install
+and build logic stays in one place, and pre-downloads the face model so the
+first start does not wait on it. It is ASCII-only (Windows PowerShell 5.1 reads
+BOM-less scripts in the legacy code page) and CRLF, and pipes native output
+through `Out-Host` so it lands in `install.log` and not in function return
+values.
 
 **The heartbeat.** The page POSTs `/heartbeat` every 15 s. Since the backend now
 also *serves* the app, the idle timeout would otherwise kill a session where
@@ -492,7 +514,8 @@ static route.
 - **The launcher is verified on macOS only** (first run from nothing, second
   run, double launch, Ctrl-C, `kill -9` of the launcher). `Start.bat` and the
   Windows paths in `start.py` (`.venv\Scripts\python.exe`, `npm.cmd`) are
-  untested.
+  untested, as is `install.ps1` (never executed; written for Windows
+  PowerShell 5.1).
 - **No zero-install package yet.** Python, plus Node for the first build, must
   be installed. A packaged app (PyInstaller bundle of backend + `out/`) would
   remove that, at the cost of MediaPipe bundling work and code signing so
