@@ -22,6 +22,18 @@ export const BRAKING = 0.9
 export const COAST = 0.3
 /** Maximum yaw rate, rad/s (~55°/s). */
 export const MAX_TURN_RATE = (55 * Math.PI) / 180
+/**
+ * Turn ramp ("turn acceleration" on real powered-chair controllers).
+ *
+ * A new steer starts at TURN_RAMP_START_FRACTION of the full yaw rate and
+ * builds to full over TURN_RAMP_SECONDS of continuous steering in the same
+ * direction. A quick head flick therefore gives a small correction — nudging
+ * back toward the centre of a path — while a held gesture still gets round a
+ * corner. Without it a flick, which lasts ~0.6–1 s once the tracker's commit
+ * and hysteresis are counted, swung the chair 30–55°.
+ */
+export const TURN_RAMP_START_FRACTION = 0.25
+export const TURN_RAMP_SECONDS = 1.2
 /** Fastest reverse, as a fraction of the forward cap. */
 export const REVERSE_FRACTION = 0.35
 /** Speed multiplier once a wheel drops off the path edge. */
@@ -49,6 +61,10 @@ export interface ChairState {
   z: number
   heading: number
   speed: number
+  /** Seconds of continuous steering in the current direction, for the turn ramp. */
+  steerTime: number
+  /** Direction currently being steered ("left", "right" or "" when not steering). */
+  steerDirection: string
   /** Index of the last nearest centreline sample, used to seed the next search. */
   lastIndex: number
   /** Arc-length position from the last step. */
@@ -71,6 +87,8 @@ export function makeChairState(centerline: Centerline): ChairState {
     z: position.z,
     heading,
     speed: 0,
+    steerTime: 0,
+    steerDirection: "",
     lastIndex: 0,
     lastS: 0,
     lastLateral: 0,
@@ -161,7 +179,17 @@ export function stepChair(
   // Powered chairs limit yaw rate as speed rises, both for stability and to
   // stop a small gesture becoming a large swerve at pace.
   const speedRatio = maxSpeed > 0 ? Math.abs(chair.speed) / maxSpeed : 0
-  const turnRate = MAX_TURN_RATE * (1 - 0.45 * Math.min(1, speedRatio))
+  const speedLimitedRate = MAX_TURN_RATE * (1 - 0.45 * Math.min(1, speedRatio))
+
+  // Soft-start the turn: any change of direction, or letting go, restarts the
+  // ramp, so every fresh gesture begins gently.
+  const steering = direction === "left" || direction === "right"
+  if (steering && direction === chair.steerDirection) chair.steerTime += dt
+  else chair.steerTime = steering ? dt : 0
+  chair.steerDirection = steering ? direction : ""
+  const ramp = Math.min(1, chair.steerTime / TURN_RAMP_SECONDS)
+  const turnRate =
+    speedLimitedRate * (TURN_RAMP_START_FRACTION + (1 - TURN_RAMP_START_FRACTION) * ramp)
 
   if (direction === "left") chair.heading -= turnRate * dt
   else if (direction === "right") chair.heading += turnRate * dt

@@ -186,6 +186,11 @@ chair up to a slow walk on its own, so getting round a corner does not mean
 alternating between "accelerate" and "turn". Tilting down always overrides it,
 down to a full stop and into reverse.
 
+**Turns start gently.** Each new left or right begins slowly and builds to a
+full-rate turn over about a second. A quick flick makes a small correction
+(roughly 10–20°), which is enough to ease back toward the middle of a path. To
+take a corner, keep holding the gesture.
+
 The **speed limit** control sets a ceiling for the whole session. Start low —
 0.5 m/s — and raise it as you get comfortable. The world is scaled to a real
 powered wheelchair: about 1.5 m/s top speed and paths 1.2–1.8 m wide.

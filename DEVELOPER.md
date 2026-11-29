@@ -162,7 +162,8 @@ polygon.
 
 Tuning, all SI: `ACCELERATION 0.55`, `BRAKING 0.9`, `COAST 0.3`,
 `MAX_TURN_RATE 55°/s`, `REVERSE_FRACTION 0.35`, `OFF_TRACK_SPEED_FACTOR 0.45`,
-`MAX_TIMESTEP 0.1`, `TURN_ASSIST_SPEED 0.35`, `TURN_ASSIST_MAX_FRACTION 0.5`.
+`MAX_TIMESTEP 0.1`, `TURN_ASSIST_SPEED 0.35`, `TURN_ASSIST_MAX_FRACTION 0.5`,
+`TURN_RAMP_START_FRACTION 0.25`, `TURN_RAMP_SECONDS 1.2`.
 
 ### `components/wheelchair-simulation.tsx` — rendering
 
@@ -289,6 +290,15 @@ available on demand by nodding down (`BRAKING 0.9 m/s²`, ~0.36 m from
 session speed limit, and only when moving forwards — turning while reversing
 steers the reverse. `up`/`down` are separate switch cases that never consult the
 assist floor, so explicit commands always override it.
+
+**Turn ramp.** A steer starts at 25 % of the yaw rate and reaches full rate
+after 1.2 s of continuous steering in one direction. A change of direction or a
+release restarts the ramp. Without it a quick flick, which lasts ~0.6–1 s once
+the 3-frame commit, hysteresis and 200 ms poll are counted, swung the chair
+30–55°, so small lane corrections were impossible. Now a 0.6 s flick turns ~13°
+and a 1 s flick ~27°, while a held turn still reaches full rate for corners.
+Lowering `MAX_TURN_RATE` instead was rejected because it would slow corners
+just as much as it softened corrections.
 
 **Frames are mirrored** (`cv2.flip(frame, 1)`). Raw webcam output is not
 mirrored, so without this left/right are inverted — worse than useless here.
